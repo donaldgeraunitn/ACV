@@ -445,14 +445,19 @@ def save_ply(
     dtype_disparity = [("disparity", "f4")]
     disparity_array = np.empty(2, dtype=dtype_disparity)
 
-    disparity = 1.0 / gaussians.mean_vectors[0, ..., -1]
-    quantiles = (
-        torch.quantile(disparity, q=torch.tensor([0.1, 0.9], device=disparity.device))
-        .float()
-        .cpu()
-        .numpy()
-    )
-    disparity_array[:] = quantiles
+    # DG [BEGIN]
+    if num_gaussians == 0:
+        disparity_array[:] = 0.0
+    else:
+        disparity = 1.0 / gaussians.mean_vectors[0, ..., -1]
+        quantiles = (
+            torch.quantile(disparity, q=torch.tensor([0.1, 0.9], device=disparity.device))
+            .float()
+            .cpu()
+            .numpy()
+        )
+        disparity_array[:] = quantiles
+    # DG [END]
     disparity_element = PlyElement.describe(disparity_array, "disparity")
 
     # Export colorspace.

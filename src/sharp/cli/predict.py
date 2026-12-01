@@ -20,6 +20,16 @@ from sharp.models import (
     RGBGaussianPredictor,
     create_predictor,
 )
+
+# DG [BEGIN]
+from sharp.models.adaptive_pruning import (
+    AdaptivePruner,
+    gaussian_features,
+    load_pruner,
+    select_gaussians,
+)
+
+# DG [END]
 from sharp.utils import io
 from sharp.utils import logging as logging_utils
 from sharp.utils.gaussians import (
@@ -29,6 +39,10 @@ from sharp.utils.gaussians import (
     unproject_gaussians,
 )
 
+# DG [BEGIN]
+from sharp.utils.pruning import prune_gaussians
+
+# DG [END]
 from .render import render_gaussians
 
 LOGGER = logging.getLogger(__name__)
@@ -73,6 +87,37 @@ DEFAULT_MODEL_URL = "https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh
     help="Device to run on. ['cpu', 'mps', 'cuda']",
 )
 @click.option("-v", "--verbose", is_flag=True, help="Activate debug logs.")
+
+# DG [BEGIN]
+@click.option(
+    "--pruner-checkpoint",
+    type=click.Path(path_type=Path, dir_okay=False, exists=True),
+    help="Select Gaussians with a trained adaptive pruning model.",
+)
+
+@click.option(
+    "--pruner-mode",
+    type=click.Choice(("threshold", "sampling")),
+    help="With --pruner-checkpoint, use the 0.5 threshold (default) or sample once per Gaussian.",
+)
+
+@click.option(
+    "--keep-ratio",
+    type=click.FloatRange(0, 1, min_open=True),
+    default=1.0,
+    show_default=True,
+    help="Fraction of Gaussians to keep with sampling. 1 disables pruning.",
+)
+
+@click.option(
+    "--prune-seed",
+    type=click.IntRange(0, 2**63 - 1),
+    default=0,
+    show_default=True,
+    help="Random seed for sampling each scene.",
+)
+# DG [END]
+
 def predict_cli(
     input_path: Path,
     output_path: Path,
@@ -80,9 +125,21 @@ def predict_cli(
     with_rendering: bool,
     device: str,
     verbose: bool,
+    # DG [BEGIN]
+    keep_ratio: float = 1.0,
+    prune_seed: int = 0,
+    pruner_checkpoint: Path | None = None,
+    pruner_mode: str | None = None,
+    # DG [END]
 ):
     """Predict Gaussians from input images."""
     logging_utils.configure(logging.DEBUG if verbose else logging.INFO)
+    # DG [BEGIN]
+    if pruner_checkpoint is not None and keep_ratio != 1.0:
+        raise click.UsageError("Choose either --pruner-checkpoint or a fixed --keep-ratio.")
+    if pruner_mode is not None and pruner_checkpoint is None:
+        raise click.UsageError("--pruner-mode requires --pruner-checkpoint.")
+    # DG [END]
 
     extensions = io.get_supported_image_extensions()
 
@@ -108,6 +165,9 @@ def predict_cli(
         else:
             device = "cpu"
     LOGGER.info("Using device %s", device)
+    # DG [BEGIN]
+    pruner = load_pruner(pruner_checkpoint, device) if pruner_checkpoint is not None else None
+    # DG [END]
 
     if with_rendering and device != "cuda":
         LOGGER.warning("Can only run rendering with gsplat on CUDA. Rendering is disabled.")
@@ -142,12 +202,28 @@ def predict_cli(
             device=device,
             dtype=torch.float32,
         )
-        gaussians = predict_image(gaussian_predictor, image, f_px, torch.device(device))
+        gaussians = predict_image(
+            gaussian_predictor,
+            image,
+            f_px,
+            torch.device(device),
+            # DG [BEGIN]
+            keep_ratio = keep_ratio,
+            prune_seed = prune_seed,
+            pruner=pruner,
+            pruner_mode=pruner_mode,
+            # DG [END]
+        )
 
         LOGGER.info("Saving 3DGS to %s", output_path)
         save_ply(gaussians, f_px, (height, width), output_path / f"{image_path.stem}.ply")
 
         if with_rendering:
+            # DG [BEGIN]
+            if gaussians.opacities.shape[1] == 0:
+                LOGGER.warning("Empty scene saved; no camera trajectory can be inferred.")
+                continue
+            # DG [END]
             output_video_path = (output_path / image_path.stem).with_suffix(".mp4")
             LOGGER.info("Rendering trajectory to %s", output_video_path)
 
@@ -161,6 +237,13 @@ def predict_image(
     image: np.ndarray,
     f_px: float,
     device: torch.device,
+    # DG [BEGIN]
+    *,
+    keep_ratio: float = 1.0,
+    prune_seed: int = 0,
+    pruner: AdaptivePruner | None = None,
+    pruner_mode: str | None = None,
+    # DG [END]
 ) -> Gaussians3D:
     """Predict Gaussians from an image."""
     internal_shape = (1536, 1536)
@@ -180,6 +263,29 @@ def predict_image(
     # Predict Gaussians in the NDC space.
     LOGGER.info("Running inference.")
     gaussians_ndc = predictor(image_resized_pt, disparity_factor)
+    # DG [BEGIN]
+    if pruner_mode is not None and pruner is None:
+        raise ValueError("A learned pruning mode requires a pruner.")
+    if keep_ratio != 1.0 or pruner is not None:
+        if pruner is not None and keep_ratio != 1.0:
+            raise ValueError("Learned pruning and fixed-ratio sampling are mutually exclusive.")
+        stride = getattr(predictor.init_model, "stride", None)
+        if not isinstance(stride, int) or stride < 1:
+            raise ValueError("Gaussian pruning requires a positive integer initializer stride.")
+        grid_shape = (image_resized_pt.shape[-2] // stride, image_resized_pt.shape[-1] // stride)
+        total = gaussians_ndc.opacities.shape[1]
+        if pruner is None:
+            gaussians_ndc = prune_gaussians(
+                gaussians_ndc, image_resized_pt, grid_shape, keep_ratio, prune_seed
+            )
+        else:
+            logits = pruner(gaussian_features(gaussians_ndc, grid_shape))
+            mode = "threshold" if pruner_mode is None else pruner_mode
+            gaussians_ndc = select_gaussians(gaussians_ndc, logits, mode=mode, seed=prune_seed)
+        LOGGER.info("Kept %d of %d Gaussians.", gaussians_ndc.opacities.shape[1], total)
+        if gaussians_ndc.opacities.shape[1] == 0:
+            return gaussians_ndc
+    # DG [END]
 
     LOGGER.info("Running postprocessing.")
     intrinsics = (
